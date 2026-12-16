@@ -20,8 +20,8 @@ except Exception:
 
 app = FastAPI(
     title="Multi-Tenant RAG Platform",
-    description="Real RAG with tenant isolation, embeddings, citations & 'I don't know' guardrail",
-    version="2.4.0"
+    description="Production-ready RAG with tenant isolation, citations, security & hybrid guardrail",
+    version="2.5.0"
 )
 
 app.add_middleware(
@@ -36,11 +36,10 @@ app.add_middleware(
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 100
 TOP_K = 4
-SIMILARITY_THRESHOLD = 0.25   # base threshold
+SIMILARITY_THRESHOLD = 0.25
 EMBED_MODEL_NAME = "all-MiniLM-L6-v2"
 DB_PATH = "rag_platform.db"
 
-# Stopwords for keyword overlap check
 STOPWORDS = {
     "what", "is", "the", "a", "an", "of", "in", "to", "for", "and", "or",
     "how", "does", "do", "are", "who", "why", "where", "when", "which",
@@ -48,7 +47,7 @@ STOPWORDS = {
     "be", "by", "from", "as", "at", "was", "were", "has", "have", "had"
 }
 
-# ============= SQLite Setup (Persistence) =============
+# ============= SQLite Setup =============
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
@@ -138,7 +137,6 @@ def generate_answer(question: str, context_chunks: List[dict]) -> str:
         except Exception as e:
             print("LLM error:", e)
 
-    # Improved fallback: combine top chunks
     parts = []
     for c in context_chunks[:3]:
         parts.append(f"[{c['filename']}] {c['text'][:300]}")
@@ -161,7 +159,6 @@ def extract_pdf_text(content: bytes) -> str:
     return "\n".join(page.extract_text() or "" for page in reader.pages)
 
 def keyword_overlap(query: str, text: str) -> int:
-    """Count meaningful keyword overlap between query and text."""
     q_words = [w for w in re.findall(r"[a-zA-Z0-9]+", query.lower()) if w not in STOPWORDS and len(w) > 2]
     t_lower = text.lower()
     return sum(1 for w in q_words if w in t_lower)
@@ -194,7 +191,7 @@ class QueryResponse(BaseModel):
 # ============= Root =============
 @app.get("/")
 async def root():
-    return {"message": "Multi-Tenant RAG Platform (Real RAG)", "status": "running", "version": "2.4.0", "docs": "/docs"}
+    return {"message": "Multi-Tenant RAG Platform (Real RAG)", "status": "running", "version": "2.5.0", "docs": "/docs"}
 
 @app.get("/health")
 async def health_check():
@@ -232,10 +229,11 @@ async def create_tenant(tenant_data: TenantCreate):
 
 @app.get("/api/v1/tenants/")
 async def list_tenants():
+    """List all tenants WITHOUT leaking API keys (Fix 1)"""
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM tenants")
+    cursor.execute("SELECT id, name, namespace, plan, rate_limit, created_at, is_active FROM tenants")
     rows = [dict(row) for row in cursor.fetchall()]
     conn.close()
     return rows
@@ -245,7 +243,7 @@ async def get_tenant(tenant_id: str):
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+    cursor.execute("SELECT id, name, namespace, plan, rate_limit, created_at, is_active FROM tenants WHERE id = ?", (tenant_id,))
     row = cursor.fetchone()
     conn.close()
     if not row:
@@ -253,13 +251,19 @@ async def get_tenant(tenant_id: str):
     return dict(row)
 
 @app.delete("/api/v1/tenants/{tenant_id}")
-async def delete_tenant(tenant_id: str):
+async def delete_tenant(tenant_id: str, x_api_key: Optional[str] = Header(None)):
+    """Delete tenant — requires API key (Fix 3)"""
     conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
-    cursor.execute("SELECT id FROM tenants WHERE id = ?", (tenant_id,))
-    if not cursor.fetchone():
+    cursor.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+    tenant = cursor.fetchone()
+    if not tenant:
         conn.close()
         raise HTTPException(status_code=404, detail="Tenant not found")
+    if not x_api_key or x_api_key != tenant["api_key"]:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Invalid or missing API key")
     
     cursor.execute("DELETE FROM tenants WHERE id = ?", (tenant_id,))
     cursor.execute("DELETE FROM documents WHERE tenant_id = ?", (tenant_id,))
@@ -288,9 +292,10 @@ async def upload_document(
     if not tenant:
         conn.close()
         raise HTTPException(status_code=404, detail="Tenant not found")
-    if x_api_key and x_api_key != tenant["api_key"]:
+    # Fix 2: API key is now COMPULSORY
+    if not x_api_key or x_api_key != tenant["api_key"]:
         conn.close()
-        raise HTTPException(status_code=403, detail="Invalid API key")
+        raise HTTPException(status_code=403, detail="Invalid or missing API key")
     if not tenant["is_active"]:
         conn.close()
         raise HTTPException(status_code=403, detail="Tenant is inactive")
@@ -349,27 +354,37 @@ async def upload_document(
     }
 
 @app.get("/api/v1/documents/{tenant_id}")
-async def list_documents(tenant_id: str):
+async def list_documents(tenant_id: str, x_api_key: Optional[str] = Header(None)):
+    """List documents — requires API key (Fix 3)"""
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
-    cursor.execute("SELECT id FROM tenants WHERE id = ?", (tenant_id,))
-    if not cursor.fetchone():
+    cursor.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+    tenant = cursor.fetchone()
+    if not tenant:
         conn.close()
         raise HTTPException(status_code=404, detail="Tenant not found")
+    if not x_api_key or x_api_key != tenant["api_key"]:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Invalid or missing API key")
     cursor.execute("SELECT * FROM documents WHERE tenant_id = ?", (tenant_id,))
     docs = [dict(row) for row in cursor.fetchall()]
     conn.close()
     return docs
 
 @app.delete("/api/v1/documents/{tenant_id}/{doc_id}")
-async def delete_document(tenant_id: str, doc_id: str):
+async def delete_document(tenant_id: str, doc_id: str, x_api_key: Optional[str] = Header(None)):
     conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
-    cursor.execute("SELECT id FROM tenants WHERE id = ?", (tenant_id,))
-    if not cursor.fetchone():
+    cursor.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+    tenant = cursor.fetchone()
+    if not tenant:
         conn.close()
         raise HTTPException(status_code=404, detail="Tenant not found")
+    if not x_api_key or x_api_key != tenant["api_key"]:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Invalid or missing API key")
     
     cursor.execute("SELECT id FROM documents WHERE id = ? AND tenant_id = ?", (doc_id, tenant_id))
     if not cursor.fetchone():
@@ -458,7 +473,6 @@ async def query_documents(
     top_kw = top["keyword_hits"]
     print(f"DEBUG: Query='{request.query}' -> Top Score={top_score}, KeywordHits={top_kw}")
 
-    # Hybrid guardrail: score must be above threshold AND at least 1 keyword match
     if top_score < SIMILARITY_THRESHOLD or top_kw == 0:
         return QueryResponse(answer="No relevant information found in the documents.", sources=[], tenant_id=tenant_id, has_relevant_data=False)
 
@@ -472,30 +486,7 @@ async def query_documents(
     return QueryResponse(answer=answer, sources=relevant, tenant_id=tenant_id, has_relevant_data=True)
 
 # ============= Metrics Endpoints =============
-@app.get("/api/v1/metrics/{tenant_id}")
-async def get_usage_metrics(tenant_id: str):
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT t.id, t.name, t.plan, t.rate_limit, m.documents, m.queries, m.storage_bytes
-        FROM tenants t JOIN usage_metrics m ON t.id = m.tenant_id
-        WHERE t.id = ?
-    """, (tenant_id,))
-    row = cursor.fetchone()
-    conn.close()
-    if not row:
-        raise HTTPException(status_code=404, detail="Tenant not found")
-    return {
-        "tenant_id": row["id"],
-        "tenant_name": row["name"],
-        "documents_uploaded": row["documents"],
-        "queries_made": row["queries"],
-        "storage_used_mb": round(row["storage_bytes"] / (1024 * 1024), 2),
-        "rate_limit_per_hour": row["rate_limit"],
-        "queries_remaining": max(0, row["rate_limit"] - row["queries"]),
-    }
-
+# Fix 4: /all route FIRST (before {tenant_id})
 @app.get("/api/v1/metrics/all")
 async def get_all_metrics():
     conn = sqlite3.connect(DB_PATH)
@@ -516,6 +507,37 @@ async def get_all_metrics():
             "queries_remaining": max(0, r["rate_limit"] - r["queries"]),
         } for r in rows
     ]
+
+@app.get("/api/v1/metrics/{tenant_id}")
+async def get_usage_metrics(tenant_id: str, x_api_key: Optional[str] = Header(None)):
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+    tenant = cursor.fetchone()
+    if not tenant:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    if not x_api_key or x_api_key != tenant["api_key"]:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Invalid or missing API key")
+
+    cursor.execute("""
+        SELECT t.id, t.name, t.plan, t.rate_limit, m.documents, m.queries, m.storage_bytes
+        FROM tenants t JOIN usage_metrics m ON t.id = m.tenant_id
+        WHERE t.id = ?
+    """, (tenant_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return {
+        "tenant_id": row["id"],
+        "tenant_name": row["name"],
+        "documents_uploaded": row["documents"],
+        "queries_made": row["queries"],
+        "storage_used_mb": round(row["storage_bytes"] / (1024 * 1024), 2),
+        "rate_limit_per_hour": row["rate_limit"],
+        "queries_remaining": max(0, row["rate_limit"] - row["queries"]),
+    }
 
 if __name__ == "__main__":
     import uvicorn

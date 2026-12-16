@@ -1,0 +1,62 @@
+[
+  {
+    "question": "What is RAG?",
+    "expected_answer_keywords": ["Retrieval-Augmented Generation", "retrieval", "language model"],
+    "should_answer": true,
+    "source_file": "rag_advanced.txt"
+  },
+  {
+    "question": "What are the benefits of RAG?",
+    "expected_answer_keywords": ["hallucination", "accurate", "up-to-date", "transparency"],
+    "should_answer": true,
+    "source_file": "test_document.txt"
+  },
+  {
+    "question": "How does RAG work?",
+    "expected_answer_keywords": ["retrieve", "documents", "knowledge base", "context"],
+    "should_answer": true,
+    "source_file": "test_document.txt"
+  },
+  {
+    "question": "What are RAG use cases?",
+    "expected_answer_keywords": ["chatbot", "research", "legal", "medical"],
+    "should_answer": true,
+    "source_file": "rag_advanced.txt"
+  },
+  {
+    "question": "What is Machine Learning?",
+    "expected_answer_keywords": ["subset", "Artificial Intelligence", "learn", "data"],
+    "should_answer": true,
+    "source_file": "test_document.txt"
+  },
+  {
+    "question": "What is Deep Learning?",
+    "expected_answer_keywords": ["subset", "Machine Learning", "neural network"],
+    "should_answer": true,
+    "source_file": "test_document.txt"
+  },
+  {
+    "question": "What is the capital of Mars?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "source_file": null
+  },
+  {
+    "question": "Who is the CEO of OpenAI?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "source_file": null
+  },
+  {
+    "question": "What is the recipe for pizza?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "source_file": null
+  },
+  {
+    "question": "What is the weather today?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "source_file": null
+  }
+]

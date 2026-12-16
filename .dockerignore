@@ -1,0 +1,7 @@
+venv/
+__pycache__/
+*.pyc
+chroma_data/
+rag_platform.db
+.git/
+*.log

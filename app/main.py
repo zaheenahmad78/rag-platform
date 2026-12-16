@@ -1,18 +1,29 @@
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Header
+from fastapi import FastAPI, HTTPException, UploadFile, File, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
 import os
+import io
 import uuid
+import re
+import sqlite3
+import numpy as np
 from datetime import datetime
+from pypdf import PdfReader
+from sentence_transformers import SentenceTransformer
+import chromadb
+
+try:
+    from openai import OpenAI
+except Exception:
+    OpenAI = None
 
 app = FastAPI(
     title="Multi-Tenant RAG Platform",
-    description="RAG-as-a-Service with tenant isolation",
-    version="1.0.0"
+    description="Real RAG with tenant isolation, embeddings, citations & 'I don't know' guardrail",
+    version="2.4.0"
 )
 
-# CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -21,12 +32,141 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ============= In-Memory Storage (Temporary) =============
-tenants_db = {}
-documents_db = {}
-usage_db = {}
+# ============= Config =============
+CHUNK_SIZE = 500
+CHUNK_OVERLAP = 100
+TOP_K = 4
+SIMILARITY_THRESHOLD = 0.25   # base threshold
+EMBED_MODEL_NAME = "all-MiniLM-L6-v2"
+DB_PATH = "rag_platform.db"
 
-# ============= Models =============
+# Stopwords for keyword overlap check
+STOPWORDS = {
+    "what", "is", "the", "a", "an", "of", "in", "to", "for", "and", "or",
+    "how", "does", "do", "are", "who", "why", "where", "when", "which",
+    "can", "you", "tell", "me", "about", "on", "with", "it", "this", "that",
+    "be", "by", "from", "as", "at", "was", "were", "has", "have", "had"
+}
+
+# ============= SQLite Setup (Persistence) =============
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS tenants (
+            id TEXT PRIMARY KEY,
+            name TEXT,
+            namespace TEXT UNIQUE,
+            api_key TEXT,
+            plan TEXT,
+            rate_limit INTEGER,
+            created_at TEXT,
+            is_active INTEGER
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS documents (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT,
+            filename TEXT,
+            file_size INTEGER,
+            file_type TEXT,
+            status TEXT,
+            uploaded_at TEXT,
+            num_chunks INTEGER
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS usage_metrics (
+            tenant_id TEXT PRIMARY KEY,
+            documents INTEGER DEFAULT 0,
+            queries INTEGER DEFAULT 0,
+            storage_bytes INTEGER DEFAULT 0
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+init_db()
+
+# ============= Embedding Model =============
+print("Loading embedding model...")
+embedder = SentenceTransformer(EMBED_MODEL_NAME)
+print("Embedding model ready.")
+
+# ============= ChromaDB =============
+chroma_client = chromadb.PersistentClient(path="./chroma_data")
+
+def get_collection(tenant_id: str):
+    return chroma_client.get_or_create_collection(
+        name=f"tenant_{tenant_id}",
+        metadata={"hnsw:space": "cosine"}
+    )
+
+# ============= LLM Helper =============
+def get_llm_client():
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key or OpenAI is None:
+        return None
+    try:
+        return OpenAI(api_key=api_key)
+    except Exception:
+        return None
+
+def generate_answer(question: str, context_chunks: List[dict]) -> str:
+    context_text = "\n\n".join(
+        f"[Source {i+1} - {c['filename']}]\n{c['text']}"
+        for i, c in enumerate(context_chunks)
+    )
+    system_prompt = (
+        "You are a document Q&A assistant. Answer ONLY using the provided context. "
+        "Never use outside knowledge. If the context does not contain the answer, "
+        "say exactly: 'No relevant information found in the documents.'"
+    )
+    client = get_llm_client()
+    if client:
+        try:
+            resp = client.chat.completions.create(
+                model=os.getenv("OPENAI_MODEL", "gpt-3.5-turbo"),
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": f"Context:\n{context_text}\n\nQuestion: {question}"}
+                ],
+                temperature=0.0,
+            )
+            return resp.choices[0].message.content.strip()
+        except Exception as e:
+            print("LLM error:", e)
+
+    # Improved fallback: combine top chunks
+    parts = []
+    for c in context_chunks[:3]:
+        parts.append(f"[{c['filename']}] {c['text'][:300]}")
+    return "Based on retrieved documents:\n\n" + "\n\n".join(parts)
+
+def chunk_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> List[str]:
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return []
+    chunks = []
+    step = max(1, size - overlap)
+    for i in range(0, len(text), step):
+        chunk = text[i:i + size]
+        if chunk.strip():
+            chunks.append(chunk.strip())
+    return chunks
+
+def extract_pdf_text(content: bytes) -> str:
+    reader = PdfReader(io.BytesIO(content))
+    return "\n".join(page.extract_text() or "" for page in reader.pages)
+
+def keyword_overlap(query: str, text: str) -> int:
+    """Count meaningful keyword overlap between query and text."""
+    q_words = [w for w in re.findall(r"[a-zA-Z0-9]+", query.lower()) if w not in STOPWORDS and len(w) > 2]
+    t_lower = text.lower()
+    return sum(1 for w in q_words if w in t_lower)
+
+# ============= Pydantic Models =============
 class TenantCreate(BaseModel):
     name: str
     namespace: str
@@ -43,338 +183,339 @@ class TenantResponse(BaseModel):
 
 class QueryRequest(BaseModel):
     query: str
-    limit: int = 5
+    limit: int = TOP_K
 
 class QueryResponse(BaseModel):
     answer: str
     sources: List[dict]
     tenant_id: str
+    has_relevant_data: bool = True
 
-# ============= Root Endpoints =============
-
+# ============= Root =============
 @app.get("/")
 async def root():
-    return {
-        "message": "Multi-Tenant RAG Platform",
-        "status": "running",
-        "version": "1.0.0",
-        "docs": "/docs"
-    }
+    return {"message": "Multi-Tenant RAG Platform (Real RAG)", "status": "running", "version": "2.4.0", "docs": "/docs"}
 
 @app.get("/health")
 async def health_check():
     return {"status": "healthy", "timestamp": datetime.now().isoformat()}
 
-# ============= Tenant APIs =============
-
+# ============= Tenant Endpoints =============
 @app.post("/api/v1/tenants/", response_model=TenantResponse)
 async def create_tenant(tenant_data: TenantCreate):
-    """Create a new tenant"""
-    
-    # Check if namespace exists
-    for tenant in tenants_db.values():
-        if tenant["namespace"] == tenant_data.namespace:
-            raise HTTPException(status_code=400, detail="Namespace already exists")
-    
-    # Generate API key
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT id FROM tenants WHERE namespace = ?", (tenant_data.namespace,))
+    if cursor.fetchone():
+        conn.close()
+        raise HTTPException(status_code=400, detail="Namespace already exists")
+
     api_key = f"tk_{uuid.uuid4().hex[:32]}"
-    
-    # Plan limits
-    plan_limits = {
-        "free": 100,
-        "pro": 1000,
-        "enterprise": 10000
-    }
-    
+    plan_limits = {"free": 100, "pro": 1000, "enterprise": 10000}
     tenant_id = str(uuid.uuid4())
-    tenant = {
-        "id": tenant_id,
-        "name": tenant_data.name,
-        "namespace": tenant_data.namespace,
-        "api_key": api_key,
-        "plan": tenant_data.plan,
-        "rate_limit": plan_limits.get(tenant_data.plan, 100),
-        "created_at": datetime.now().isoformat(),
-        "is_active": True
+    created_at = datetime.now().isoformat()
+    
+    cursor.execute("""
+        INSERT INTO tenants (id, name, namespace, api_key, plan, rate_limit, created_at, is_active)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (tenant_id, tenant_data.name, tenant_data.namespace, api_key, tenant_data.plan, plan_limits.get(tenant_data.plan, 100), created_at, 1))
+    cursor.execute("INSERT INTO usage_metrics (tenant_id) VALUES (?)", (tenant_id,))
+    conn.commit()
+    conn.close()
+
+    get_collection(tenant_id)
+    return {
+        "id": tenant_id, "name": tenant_data.name, "namespace": tenant_data.namespace,
+        "api_key": api_key, "plan": tenant_data.plan, "rate_limit": plan_limits.get(tenant_data.plan, 100),
+        "created_at": created_at
     }
-    
-    tenants_db[tenant_id] = tenant
-    documents_db[tenant_id] = []
-    
-    return tenant
 
 @app.get("/api/v1/tenants/")
 async def list_tenants():
-    """List all tenants"""
-    return list(tenants_db.values())
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM tenants")
+    rows = [dict(row) for row in cursor.fetchall()]
+    conn.close()
+    return rows
 
 @app.get("/api/v1/tenants/{tenant_id}")
 async def get_tenant(tenant_id: str):
-    """Get tenant by ID"""
-    tenant = tenants_db.get(tenant_id)
-    if not tenant:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
         raise HTTPException(status_code=404, detail="Tenant not found")
-    return tenant
+    return dict(row)
 
 @app.delete("/api/v1/tenants/{tenant_id}")
 async def delete_tenant(tenant_id: str):
-    """Delete a tenant"""
-    if tenant_id not in tenants_db:
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT id FROM tenants WHERE id = ?", (tenant_id,))
+    if not cursor.fetchone():
+        conn.close()
         raise HTTPException(status_code=404, detail="Tenant not found")
     
-    del tenants_db[tenant_id]
-    if tenant_id in documents_db:
-        del documents_db[tenant_id]
-    if tenant_id in usage_db:
-        del usage_db[tenant_id]
-    
+    cursor.execute("DELETE FROM tenants WHERE id = ?", (tenant_id,))
+    cursor.execute("DELETE FROM documents WHERE tenant_id = ?", (tenant_id,))
+    cursor.execute("DELETE FROM usage_metrics WHERE tenant_id = ?", (tenant_id,))
+    conn.commit()
+    conn.close()
+
+    try:
+        chroma_client.delete_collection(name=f"tenant_{tenant_id}")
+    except Exception:
+        pass
     return {"status": "success", "message": "Tenant deleted"}
 
-# ============= Document APIs =============
-
+# ============= Document Endpoints =============
 @app.post("/api/v1/documents/upload/{tenant_id}")
 async def upload_document(
     tenant_id: str,
     file: UploadFile = File(...),
     x_api_key: Optional[str] = Header(None)
 ):
-    """Upload a document for a tenant"""
-    
-    # Verify tenant exists
-    tenant = tenants_db.get(tenant_id)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+    tenant = cursor.fetchone()
     if not tenant:
+        conn.close()
         raise HTTPException(status_code=404, detail="Tenant not found")
-    
-    # Verify API key
     if x_api_key and x_api_key != tenant["api_key"]:
+        conn.close()
         raise HTTPException(status_code=403, detail="Invalid API key")
-    
-    if not tenant.get("is_active", True):
+    if not tenant["is_active"]:
+        conn.close()
         raise HTTPException(status_code=403, detail="Tenant is inactive")
-    
-    # Read file content
+
     content = await file.read()
-    
-    # Check file size (max 10MB)
     if len(content) > 10 * 1024 * 1024:
+        conn.close()
         raise HTTPException(status_code=413, detail="File too large. Max 10MB")
-    
-    # Simple processing
+
     doc_id = str(uuid.uuid4())
-    
-    # Try to extract text based on file type
-    file_content = ""
-    if file.filename.lower().endswith('.txt'):
+    filename = file.filename or "unknown.txt"
+
+    if filename.lower().endswith(".txt"):
         try:
-            file_content = content.decode('utf-8')
-        except:
-            file_content = "Cannot decode file content"
-    elif file.filename.lower().endswith('.pdf'):
-        file_content = "PDF content - would need PyPDF2 for extraction"
+            text = content.decode("utf-8")
+        except Exception:
+            text = content.decode("latin-1", errors="ignore")
+    elif filename.lower().endswith(".pdf"):
+        try:
+            text = extract_pdf_text(content)
+        except Exception as e:
+            conn.close()
+            raise HTTPException(status_code=400, detail=f"PDF extraction failed: {e}")
     else:
-        file_content = "Unsupported file type for preview"
+        conn.close()
+        raise HTTPException(status_code=400, detail="Only .txt and .pdf supported")
+
+    if not text.strip():
+        conn.close()
+        raise HTTPException(status_code=400, detail="No extractable text in file")
+
+    chunks = chunk_text(text)
+    embeddings = embedder.encode(chunks).tolist()
+    collection = get_collection(tenant_id)
+    ids = [f"{doc_id}_chunk_{i}" for i in range(len(chunks))]
+    metadatas = [{"doc_id": doc_id, "filename": filename, "chunk_index": i} for i in range(len(chunks))]
+    collection.add(documents=chunks, embeddings=embeddings, ids=ids, metadatas=metadatas)
+
+    uploaded_at = datetime.now().isoformat()
+    cursor.execute("""
+        INSERT INTO documents (id, tenant_id, filename, file_size, file_type, status, uploaded_at, num_chunks)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (doc_id, tenant_id, filename, len(content), filename.split(".")[-1] if "." in filename else "unknown", "ready", uploaded_at, len(chunks)))
     
-    doc = {
-        "id": doc_id,
-        "tenant_id": tenant_id,
-        "filename": file.filename,
-        "file_size": len(content),
-        "file_type": file.filename.split('.')[-1] if '.' in file.filename else 'unknown',
-        "status": "ready",
-        "uploaded_at": datetime.now().isoformat(),
-        "content_preview": file_content[:500] if len(file_content) > 500 else file_content,
-        "full_content": file_content
-    }
-    
-    if tenant_id not in documents_db:
-        documents_db[tenant_id] = []
-    documents_db[tenant_id].append(doc)
-    
-    # Track usage
-    if tenant_id not in usage_db:
-        usage_db[tenant_id] = {"documents": 0, "queries": 0, "storage_bytes": 0}
-    usage_db[tenant_id]["documents"] += 1
-    usage_db[tenant_id]["storage_bytes"] += len(content)
-    
+    cursor.execute("""
+        UPDATE usage_metrics SET documents = documents + 1, storage_bytes = storage_bytes + ?
+        WHERE tenant_id = ?
+    """, (len(content), tenant_id))
+    conn.commit()
+    conn.close()
+
     return {
-        "status": "success",
-        "doc_id": doc_id,
-        "filename": file.filename,
-        "file_size": len(content),
-        "message": "Document uploaded successfully"
+        "status": "success", "doc_id": doc_id, "filename": filename,
+        "file_size": len(content), "chunks_indexed": len(chunks),
+        "message": "Document uploaded, chunked, embedded and indexed"
     }
 
 @app.get("/api/v1/documents/{tenant_id}")
 async def list_documents(tenant_id: str):
-    """List all documents for a tenant"""
-    
-    tenant = tenants_db.get(tenant_id)
-    if not tenant:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("SELECT id FROM tenants WHERE id = ?", (tenant_id,))
+    if not cursor.fetchone():
+        conn.close()
         raise HTTPException(status_code=404, detail="Tenant not found")
-    
-    docs = documents_db.get(tenant_id, [])
-    return [
-        {
-            "id": d["id"],
-            "filename": d["filename"],
-            "file_size": d["file_size"],
-            "file_type": d.get("file_type", "unknown"),
-            "status": d["status"],
-            "uploaded_at": d["uploaded_at"]
-        }
-        for d in docs
-    ]
+    cursor.execute("SELECT * FROM documents WHERE tenant_id = ?", (tenant_id,))
+    docs = [dict(row) for row in cursor.fetchall()]
+    conn.close()
+    return docs
 
 @app.delete("/api/v1/documents/{tenant_id}/{doc_id}")
 async def delete_document(tenant_id: str, doc_id: str):
-    """Delete a specific document"""
-    
-    if tenant_id not in tenants_db:
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT id FROM tenants WHERE id = ?", (tenant_id,))
+    if not cursor.fetchone():
+        conn.close()
         raise HTTPException(status_code=404, detail="Tenant not found")
     
-    docs = documents_db.get(tenant_id, [])
-    for i, doc in enumerate(docs):
-        if doc["id"] == doc_id:
-            del docs[i]
-            return {"status": "success", "message": "Document deleted"}
-    
-    raise HTTPException(status_code=404, detail="Document not found")
+    cursor.execute("SELECT id FROM documents WHERE id = ? AND tenant_id = ?", (doc_id, tenant_id))
+    if not cursor.fetchone():
+        conn.close()
+        raise HTTPException(status_code=404, detail="Document not found")
 
-# ============= Query API =============
+    cursor.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+    conn.commit()
+    conn.close()
 
+    try:
+        collection = get_collection(tenant_id)
+        collection.delete(where={"doc_id": doc_id})
+    except Exception:
+        pass
+    return {"status": "success", "message": "Document deleted"}
+
+# ============= Query Endpoint =============
 @app.post("/api/v1/query/{tenant_id}", response_model=QueryResponse)
 async def query_documents(
     tenant_id: str,
     request: QueryRequest,
     x_api_key: Optional[str] = Header(None)
 ):
-    """Query documents for a tenant"""
-    
-    # Verify tenant exists
-    tenant = tenants_db.get(tenant_id)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+    tenant = cursor.fetchone()
     if not tenant:
+        conn.close()
         raise HTTPException(status_code=404, detail="Tenant not found")
-    
-    # Verify API key
     if not x_api_key or x_api_key != tenant["api_key"]:
+        conn.close()
         raise HTTPException(status_code=403, detail="Invalid or missing API key")
+
+    cursor.execute("SELECT queries, rate_limit FROM usage_metrics JOIN tenants ON usage_metrics.tenant_id = tenants.id WHERE tenants.id = ?", (tenant_id,))
+    usage_row = cursor.fetchone()
+    queries_made = usage_row["queries"] + 1 if usage_row else 1
+    rate_limit = tenant["rate_limit"]
     
-    # Rate limiting
-    if tenant_id not in usage_db:
-        usage_db[tenant_id] = {"documents": 0, "queries": 0}
-    
-    usage_db[tenant_id]["queries"] = usage_db[tenant_id].get("queries", 0) + 1
-    
-    # Check rate limit
-    if usage_db[tenant_id]["queries"] > tenant.get("rate_limit", 100):
-        raise HTTPException(
-            status_code=429, 
-            detail=f"Rate limit exceeded. Max {tenant.get('rate_limit', 100)} queries per hour"
-        )
-    
-    # Get tenant documents
-    docs = documents_db.get(tenant_id, [])
-    
+    if queries_made > rate_limit:
+        conn.close()
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+
+    cursor.execute("UPDATE usage_metrics SET queries = queries + 1 WHERE tenant_id = ?", (tenant_id,))
+    conn.commit()
+
+    cursor.execute("SELECT id FROM documents WHERE tenant_id = ?", (tenant_id,))
+    docs = cursor.fetchall()
     if not docs:
-        return QueryResponse(
-            answer="No documents found for this tenant.",
-            sources=[],
-            tenant_id=tenant_id
-        )
-    
-    # Simple keyword search
-    query_words = request.query.lower().split()
-    
-    if not query_words:
-        return QueryResponse(
-            answer="Please provide a valid query.",
-            sources=[],
-            tenant_id=tenant_id
-        )
-    
-    results = []
-    
-    for doc in docs:
-        if doc["status"] == "ready":
-            content = doc.get("full_content", doc.get("content_preview", "")).lower()
-            
-            # Calculate relevance score
-            matched_words = 0
-            for word in query_words:
-                if word in content:
-                    matched_words += 1
-            
-            # Also check filename
-            filename_match = sum(1 for word in query_words if word in doc["filename"].lower())
-            matched_words += filename_match * 0.5
-            
-            if matched_words > 0:
-                score = matched_words / len(query_words) if query_words else 0
-                results.append({
-                    "doc_id": doc["id"],
-                    "filename": doc["filename"],
-                    "text": doc.get("content_preview", "")[:300],
-                    "score": min(score, 1.0),
-                    "matched_keywords": matched_words
-                })
-    
-    # Sort by score
-    results.sort(key=lambda x: x["score"], reverse=True)
-    results = results[:request.limit]
-    
-    if not results:
-        answer = "No relevant documents found for your query. Try different keywords."
-    else:
-        answer_parts = []
-        for r in results[:3]:
-            if r["score"] > 0.2:
-                answer_parts.append(f"From '{r['filename']}': {r['text'][:200]}")
-        
-        if answer_parts:
-            answer = "Based on the documents:\n\n" + "\n\n".join(answer_parts)
-        else:
-            answer = f"Found {len(results)} document(s) but none have high relevance."
-    
-    return QueryResponse(
-        answer=answer,
-        sources=results,
-        tenant_id=tenant_id
-    )
+        conn.close()
+        return QueryResponse(answer="No documents found for this tenant.", sources=[], tenant_id=tenant_id, has_relevant_data=False)
+    conn.close()
 
-# ============= Usage Metrics =============
+    q_emb = embedder.encode([request.query]).tolist()
+    collection = get_collection(tenant_id)
+    try:
+        results = collection.query(query_embeddings=q_emb, n_results=request.limit)
+    except Exception:
+        results = {"documents": [[]], "metadatas": [[]], "distances": [[]]}
 
+    chunks = results.get("documents", [[]])[0]
+    metas = results.get("metadatas", [[]])[0]
+    dists = results.get("distances", [[]])[0]
+
+    if not chunks:
+        return QueryResponse(answer="No relevant information found in the documents.", sources=[], tenant_id=tenant_id, has_relevant_data=False)
+
+    scored = []
+    for text, meta, dist in zip(chunks, metas, dists):
+        sim = 1.0 - float(dist)
+        kw_hits = keyword_overlap(request.query, text)
+        scored.append({
+            "text": text,
+            "filename": meta.get("filename", "unknown"),
+            "doc_id": meta.get("doc_id"),
+            "chunk_index": meta.get("chunk_index"),
+            "score": round(sim, 4),
+            "keyword_hits": kw_hits
+        })
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    top = scored[0]
+    top_score = top["score"]
+    top_kw = top["keyword_hits"]
+    print(f"DEBUG: Query='{request.query}' -> Top Score={top_score}, KeywordHits={top_kw}")
+
+    # Hybrid guardrail: score must be above threshold AND at least 1 keyword match
+    if top_score < SIMILARITY_THRESHOLD or top_kw == 0:
+        return QueryResponse(answer="No relevant information found in the documents.", sources=[], tenant_id=tenant_id, has_relevant_data=False)
+
+    relevant = [
+        {k: v for k, v in c.items() if k != "keyword_hits"}
+        for c in scored
+        if c["score"] >= SIMILARITY_THRESHOLD and c["keyword_hits"] > 0
+    ]
+    answer = generate_answer(request.query, relevant)
+
+    return QueryResponse(answer=answer, sources=relevant, tenant_id=tenant_id, has_relevant_data=True)
+
+# ============= Metrics Endpoints =============
 @app.get("/api/v1/metrics/{tenant_id}")
 async def get_usage_metrics(tenant_id: str):
-    """Get usage metrics for a tenant"""
-    
-    tenant = tenants_db.get(tenant_id)
-    if not tenant:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT t.id, t.name, t.plan, t.rate_limit, m.documents, m.queries, m.storage_bytes
+        FROM tenants t JOIN usage_metrics m ON t.id = m.tenant_id
+        WHERE t.id = ?
+    """, (tenant_id,))
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
         raise HTTPException(status_code=404, detail="Tenant not found")
-    
-    usage = usage_db.get(tenant_id, {"documents": 0, "queries": 0, "storage_bytes": 0})
-    
-    storage_mb = round(usage.get("storage_bytes", 0) / (1024 * 1024), 2)
-    
     return {
-        "tenant_id": tenant_id,
-        "tenant_name": tenant["name"],
-        "tenant_namespace": tenant["namespace"],
-        "plan": tenant["plan"],
-        "documents_uploaded": usage.get("documents", 0),
-        "queries_made": usage.get("queries", 0),
-        "storage_used_mb": storage_mb,
-        "rate_limit_per_hour": tenant.get("rate_limit", 100),
-        "queries_remaining": max(0, tenant.get("rate_limit", 100) - usage.get("queries", 0)),
-        "is_active": tenant.get("is_active", True)
+        "tenant_id": row["id"],
+        "tenant_name": row["name"],
+        "documents_uploaded": row["documents"],
+        "queries_made": row["queries"],
+        "storage_used_mb": round(row["storage_bytes"] / (1024 * 1024), 2),
+        "rate_limit_per_hour": row["rate_limit"],
+        "queries_remaining": max(0, row["rate_limit"] - row["queries"]),
     }
 
 @app.get("/api/v1/metrics/all")
 async def get_all_metrics():
-    """Get metrics for all tenants"""
-    metrics = []
-    for tenant_id in tenants_db:
-        metrics.append(await get_usage_metrics(tenant_id))
-    return metrics
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT t.id, t.name, t.plan, t.rate_limit, m.documents, m.queries, m.storage_bytes
+        FROM tenants t JOIN usage_metrics m ON t.id = m.tenant_id
+    """)
+    rows = cursor.fetchall()
+    conn.close()
+    return [
+        {
+            "tenant_id": r["id"], "tenant_name": r["name"],
+            "documents_uploaded": r["documents"], "queries_made": r["queries"],
+            "storage_used_mb": round(r["storage_bytes"] / (1024 * 1024), 2),
+            "rate_limit_per_hour": r["rate_limit"],
+            "queries_remaining": max(0, r["rate_limit"] - r["queries"]),
+        } for r in rows
+    ]
 
 if __name__ == "__main__":
     import uvicorn

@@ -8,7 +8,7 @@ import uuid
 import re
 import sqlite3
 import numpy as np
-from datetime import datetime
+from datetime import datetime, timedelta
 from pypdf import PdfReader
 from sentence_transformers import SentenceTransformer
 import chromadb
@@ -21,7 +21,7 @@ except Exception:
 app = FastAPI(
     title="Multi-Tenant RAG Platform",
     description="Production-ready RAG with tenant isolation, citations, security & hybrid guardrail",
-    version="2.5.0"
+    version="2.6.0"
 )
 
 app.add_middleware(
@@ -80,9 +80,16 @@ def init_db():
             tenant_id TEXT PRIMARY KEY,
             documents INTEGER DEFAULT 0,
             queries INTEGER DEFAULT 0,
-            storage_bytes INTEGER DEFAULT 0
+            storage_bytes INTEGER DEFAULT 0,
+            last_reset TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    # Safe migration: agar purane DB mein last_reset column nahi hai toh add karo
+    try:
+        cursor.execute("ALTER TABLE usage_metrics ADD COLUMN last_reset TEXT")
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    cursor.execute("UPDATE usage_metrics SET last_reset = ? WHERE last_reset IS NULL", (datetime.now().isoformat(),))
     conn.commit()
     conn.close()
 
@@ -191,7 +198,7 @@ class QueryResponse(BaseModel):
 # ============= Root =============
 @app.get("/")
 async def root():
-    return {"message": "Multi-Tenant RAG Platform (Real RAG)", "status": "running", "version": "2.5.0", "docs": "/docs"}
+    return {"message": "Multi-Tenant RAG Platform (Real RAG)", "status": "running", "version": "2.6.0", "docs": "/docs"}
 
 @app.get("/health")
 async def health_check():
@@ -216,7 +223,7 @@ async def create_tenant(tenant_data: TenantCreate):
         INSERT INTO tenants (id, name, namespace, api_key, plan, rate_limit, created_at, is_active)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     """, (tenant_id, tenant_data.name, tenant_data.namespace, api_key, tenant_data.plan, plan_limits.get(tenant_data.plan, 100), created_at, 1))
-    cursor.execute("INSERT INTO usage_metrics (tenant_id) VALUES (?)", (tenant_id,))
+    cursor.execute("INSERT INTO usage_metrics (tenant_id, last_reset) VALUES (?, ?)", (tenant_id, created_at))
     conn.commit()
     conn.close()
 
@@ -229,7 +236,7 @@ async def create_tenant(tenant_data: TenantCreate):
 
 @app.get("/api/v1/tenants/")
 async def list_tenants():
-    """List all tenants WITHOUT leaking API keys (Fix 1)"""
+    """List all tenants WITHOUT leaking API keys"""
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
@@ -252,7 +259,6 @@ async def get_tenant(tenant_id: str):
 
 @app.delete("/api/v1/tenants/{tenant_id}")
 async def delete_tenant(tenant_id: str, x_api_key: Optional[str] = Header(None)):
-    """Delete tenant — requires API key (Fix 3)"""
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
@@ -292,7 +298,6 @@ async def upload_document(
     if not tenant:
         conn.close()
         raise HTTPException(status_code=404, detail="Tenant not found")
-    # Fix 2: API key is now COMPULSORY
     if not x_api_key or x_api_key != tenant["api_key"]:
         conn.close()
         raise HTTPException(status_code=403, detail="Invalid or missing API key")
@@ -355,7 +360,6 @@ async def upload_document(
 
 @app.get("/api/v1/documents/{tenant_id}")
 async def list_documents(tenant_id: str, x_api_key: Optional[str] = Header(None)):
-    """List documents — requires API key (Fix 3)"""
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
@@ -421,14 +425,30 @@ async def query_documents(
         conn.close()
         raise HTTPException(status_code=403, detail="Invalid or missing API key")
 
-    cursor.execute("SELECT queries, rate_limit FROM usage_metrics JOIN tenants ON usage_metrics.tenant_id = tenants.id WHERE tenants.id = ?", (tenant_id,))
+    # ===== Rate limit with hourly reset =====
+    cursor.execute("SELECT queries, last_reset FROM usage_metrics WHERE tenant_id = ?", (tenant_id,))
     usage_row = cursor.fetchone()
-    queries_made = usage_row["queries"] + 1 if usage_row else 1
+    now = datetime.now()
+    if usage_row and usage_row["last_reset"]:
+        try:
+            last_reset = datetime.fromisoformat(usage_row["last_reset"])
+        except Exception:
+            last_reset = now
+        if now - last_reset >= timedelta(hours=1):
+            cursor.execute("UPDATE usage_metrics SET queries = 0, last_reset = ? WHERE tenant_id = ?", (now.isoformat(), tenant_id))
+            conn.commit()
+            queries_made = 0
+        else:
+            queries_made = usage_row["queries"]
+    else:
+        queries_made = 0
+        cursor.execute("UPDATE usage_metrics SET last_reset = ? WHERE tenant_id = ?", (now.isoformat(), tenant_id))
+        conn.commit()
+
     rate_limit = tenant["rate_limit"]
-    
-    if queries_made > rate_limit:
+    if queries_made >= rate_limit:
         conn.close()
-        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+        raise HTTPException(status_code=429, detail=f"Rate limit exceeded. Max {rate_limit} queries per hour")
 
     cursor.execute("UPDATE usage_metrics SET queries = queries + 1 WHERE tenant_id = ?", (tenant_id,))
     conn.commit()
@@ -486,14 +506,13 @@ async def query_documents(
     return QueryResponse(answer=answer, sources=relevant, tenant_id=tenant_id, has_relevant_data=True)
 
 # ============= Metrics Endpoints =============
-# Fix 4: /all route FIRST (before {tenant_id})
 @app.get("/api/v1/metrics/all")
 async def get_all_metrics():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT t.id, t.name, t.plan, t.rate_limit, m.documents, m.queries, m.storage_bytes
+        SELECT t.id, t.name, t.plan, t.rate_limit, m.documents, m.queries, m.storage_bytes, m.last_reset
         FROM tenants t JOIN usage_metrics m ON t.id = m.tenant_id
     """)
     rows = cursor.fetchall()
@@ -505,6 +524,7 @@ async def get_all_metrics():
             "storage_used_mb": round(r["storage_bytes"] / (1024 * 1024), 2),
             "rate_limit_per_hour": r["rate_limit"],
             "queries_remaining": max(0, r["rate_limit"] - r["queries"]),
+            "last_reset": r["last_reset"],
         } for r in rows
     ]
 
@@ -523,7 +543,7 @@ async def get_usage_metrics(tenant_id: str, x_api_key: Optional[str] = Header(No
         raise HTTPException(status_code=403, detail="Invalid or missing API key")
 
     cursor.execute("""
-        SELECT t.id, t.name, t.plan, t.rate_limit, m.documents, m.queries, m.storage_bytes
+        SELECT t.id, t.name, t.plan, t.rate_limit, m.documents, m.queries, m.storage_bytes, m.last_reset
         FROM tenants t JOIN usage_metrics m ON t.id = m.tenant_id
         WHERE t.id = ?
     """, (tenant_id,))
@@ -537,6 +557,7 @@ async def get_usage_metrics(tenant_id: str, x_api_key: Optional[str] = Header(No
         "storage_used_mb": round(row["storage_bytes"] / (1024 * 1024), 2),
         "rate_limit_per_hour": row["rate_limit"],
         "queries_remaining": max(0, row["rate_limit"] - row["queries"]),
+        "last_reset": row["last_reset"],
     }
 
 if __name__ == "__main__":

@@ -1,9 +1,19 @@
+import os
 import json
 import requests
 
-BASE_URL = "http://127.0.0.1:8000"
-TENANT_ID = "b893941e-6167-4b7e-aecc-5d354a75e089"
-API_KEY = "tk_04b0430826ce438aa3d7f76f8e44cc39"
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+BASE_URL = os.getenv("RAG_BASE_URL", "http://127.0.0.1:8000")
+TENANT_ID = os.getenv("RAG_TENANT_ID")
+API_KEY = os.getenv("RAG_API_KEY")
+
+if not TENANT_ID or not API_KEY:
+    raise SystemExit("Set RAG_TENANT_ID and RAG_API_KEY in .env before running.")
 
 with open("eval_set.json", "r", encoding="utf-8") as f:
     eval_set = json.load(f)
@@ -32,7 +42,6 @@ for item in eval_set:
     answer = data.get("answer", "")
     sources = data.get("sources", [])
 
-    # Retrieval hit rate
     if expected_source:
         retrieval_total += 1
         hit = any(s.get("filename") == expected_source for s in sources)

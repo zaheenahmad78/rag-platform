@@ -3,60 +3,120 @@
     "question": "What is RAG?",
     "expected_answer_keywords": ["Retrieval-Augmented Generation", "retrieval", "language model"],
     "should_answer": true,
-    "source_file": "rag_advanced.txt"
+    "expected_source": "rag_advanced.txt"
   },
   {
     "question": "What are the benefits of RAG?",
     "expected_answer_keywords": ["hallucination", "accurate", "up-to-date", "transparency"],
     "should_answer": true,
-    "source_file": "test_document.txt"
+    "expected_source": "test_document.txt"
   },
   {
     "question": "How does RAG work?",
     "expected_answer_keywords": ["retrieve", "documents", "knowledge base", "context"],
     "should_answer": true,
-    "source_file": "test_document.txt"
+    "expected_source": "test_document.txt"
   },
   {
     "question": "What are RAG use cases?",
     "expected_answer_keywords": ["chatbot", "research", "legal", "medical"],
     "should_answer": true,
-    "source_file": "rag_advanced.txt"
+    "expected_source": "rag_advanced.txt"
   },
   {
     "question": "What is Machine Learning?",
     "expected_answer_keywords": ["subset", "Artificial Intelligence", "learn", "data"],
     "should_answer": true,
-    "source_file": "test_document.txt"
+    "expected_source": "machine_learning_deep.txt"
   },
   {
     "question": "What is Deep Learning?",
     "expected_answer_keywords": ["subset", "Machine Learning", "neural network"],
     "should_answer": true,
-    "source_file": "test_document.txt"
+    "expected_source": "deep_learning.txt"
+  },
+  {
+    "question": "What is Data Science?",
+    "expected_answer_keywords": ["data", "analysis", "statistics", "insights"],
+    "should_answer": true,
+    "expected_source": "data_science.txt"
+  },
+  {
+    "question": "What is Data Science analytics?",
+    "expected_answer_keywords": ["analytics", "data", "model", "predict"],
+    "should_answer": true,
+    "expected_source": "data_science_analytics.txt"
   },
   {
     "question": "What is the capital of Mars?",
     "expected_answer_keywords": [],
     "should_answer": false,
-    "source_file": null
+    "expected_source": null
   },
   {
     "question": "Who is the CEO of OpenAI?",
     "expected_answer_keywords": [],
     "should_answer": false,
-    "source_file": null
+    "expected_source": null
   },
   {
     "question": "What is the recipe for pizza?",
     "expected_answer_keywords": [],
     "should_answer": false,
-    "source_file": null
+    "expected_source": null
   },
   {
     "question": "What is the weather today?",
     "expected_answer_keywords": [],
     "should_answer": false,
-    "source_file": null
+    "expected_source": null
+  },
+  {
+    "question": "What is the stock price of Apple?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "expected_source": null
+  },
+  {
+    "question": "Who won the football match yesterday?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "expected_source": null
+  },
+  {
+    "question": "How do I cook pasta?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "expected_source": null
+  },
+  {
+    "question": "What is the population of Mumbai?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "expected_source": null
+  },
+  {
+    "question": "What is the translation of hello in French?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "expected_source": null
+  },
+  {
+    "question": "What is quantum entanglement?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "expected_source": null
+  },
+  {
+    "question": "What is the boiling point of mercury?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "expected_source": null
+  },
+  {
+    "question": "Who painted the Mona Lisa?",
+    "expected_answer_keywords": [],
+    "should_answer": false,
+    "expected_source": null
   }
 ]

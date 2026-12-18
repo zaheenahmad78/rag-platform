@@ -21,7 +21,7 @@ except Exception:
 app = FastAPI(
     title="Multi-Tenant RAG Platform",
     description="Production-ready RAG with tenant isolation, citations, security & hybrid guardrail",
-    version="2.6.0"
+    version="2.7.0"
 )
 
 app.add_middleware(
@@ -88,7 +88,7 @@ def init_db():
     try:
         cursor.execute("ALTER TABLE usage_metrics ADD COLUMN last_reset TEXT")
     except sqlite3.OperationalError:
-        pass  # column already exists
+        pass
     cursor.execute("UPDATE usage_metrics SET last_reset = ? WHERE last_reset IS NULL", (datetime.now().isoformat(),))
     conn.commit()
     conn.close()
@@ -198,9 +198,10 @@ class QueryResponse(BaseModel):
 # ============= Root =============
 @app.get("/")
 async def root():
-    return {"message": "Multi-Tenant RAG Platform (Real RAG)", "status": "running", "version": "2.6.0", "docs": "/docs"}
+    return {"message": "Multi-Tenant RAG Platform (Real RAG)", "status": "running", "version": "2.7.0", "docs": "/docs"}
 
-@app.get("/health")
+# ============= Health (GET + HEAD for uptime monitors) =============
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check():
     return {"status": "healthy", "timestamp": datetime.now().isoformat()}
 
@@ -236,7 +237,6 @@ async def create_tenant(tenant_data: TenantCreate):
 
 @app.get("/api/v1/tenants/")
 async def list_tenants():
-    """List all tenants WITHOUT leaking API keys"""
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()

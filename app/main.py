@@ -10,7 +10,7 @@ import sqlite3
 import numpy as np
 from datetime import datetime, timedelta
 from pypdf import PdfReader
-from sentence_transformers import SentenceTransformer
+from fastembed import TextEmbedding
 import chromadb
 
 try:
@@ -21,7 +21,7 @@ except Exception:
 app = FastAPI(
     title="Multi-Tenant RAG Platform",
     description="Production-ready RAG with tenant isolation, citations, security & hybrid guardrail",
-    version="2.7.0"
+    version="2.8.0"
 )
 
 app.add_middleware(
@@ -37,7 +37,7 @@ CHUNK_SIZE = 500
 CHUNK_OVERLAP = 100
 TOP_K = 4
 SIMILARITY_THRESHOLD = 0.25
-EMBED_MODEL_NAME = "all-MiniLM-L6-v2"
+EMBED_MODEL_NAME = "BAAI/bge-small-en-v1.5"  # fastembed compatible (384 dims)
 DB_PATH = "rag_platform.db"
 
 STOPWORDS = {
@@ -84,7 +84,6 @@ def init_db():
             last_reset TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    # Safe migration: agar purane DB mein last_reset column nahi hai toh add karo
     try:
         cursor.execute("ALTER TABLE usage_metrics ADD COLUMN last_reset TEXT")
     except sqlite3.OperationalError:
@@ -95,10 +94,16 @@ def init_db():
 
 init_db()
 
-# ============= Embedding Model =============
-print("Loading embedding model...")
-embedder = SentenceTransformer(EMBED_MODEL_NAME)
-print("Embedding model ready.")
+# ============= Embedding Model (Lazy loaded for low RAM) =============
+embedder = None
+
+def get_embedder():
+    global embedder
+    if embedder is None:
+        print("Loading fastembed model...")
+        embedder = TextEmbedding(model_name=EMBED_MODEL_NAME)
+        print("Fastembed model ready.")
+    return embedder
 
 # ============= ChromaDB =============
 chroma_client = chromadb.PersistentClient(path="./chroma_data")
@@ -198,7 +203,7 @@ class QueryResponse(BaseModel):
 # ============= Root =============
 @app.get("/")
 async def root():
-    return {"message": "Multi-Tenant RAG Platform (Real RAG)", "status": "running", "version": "2.7.0", "docs": "/docs"}
+    return {"message": "Multi-Tenant RAG Platform (Real RAG)", "status": "running", "version": "2.8.0", "docs": "/docs"}
 
 # ============= Health (GET + HEAD for uptime monitors) =============
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -333,7 +338,9 @@ async def upload_document(
         raise HTTPException(status_code=400, detail="No extractable text in file")
 
     chunks = chunk_text(text)
-    embeddings = embedder.encode(chunks).tolist()
+    emb = get_embedder()
+    embeddings = [e.tolist() for e in emb.embed(chunks)]
+    
     collection = get_collection(tenant_id)
     ids = [f"{doc_id}_chunk_{i}" for i in range(len(chunks))]
     metadatas = [{"doc_id": doc_id, "filename": filename, "chunk_index": i} for i in range(len(chunks))]
@@ -460,10 +467,12 @@ async def query_documents(
         return QueryResponse(answer="No documents found for this tenant.", sources=[], tenant_id=tenant_id, has_relevant_data=False)
     conn.close()
 
-    q_emb = embedder.encode([request.query]).tolist()
+    emb = get_embedder()
+    q_emb = next(emb.embed([request.query])).tolist()
+    
     collection = get_collection(tenant_id)
     try:
-        results = collection.query(query_embeddings=q_emb, n_results=request.limit)
+        results = collection.query(query_embeddings=[q_emb], n_results=request.limit)
     except Exception:
         results = {"documents": [[]], "metadatas": [[]], "distances": [[]]}
 

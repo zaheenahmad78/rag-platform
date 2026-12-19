@@ -21,7 +21,7 @@ except Exception:
 app = FastAPI(
     title="Multi-Tenant RAG Platform",
     description="Production-ready RAG with tenant isolation, citations, security & hybrid guardrail",
-    version="2.8.0"
+    version="2.8.1"
 )
 
 app.add_middleware(
@@ -149,9 +149,10 @@ def generate_answer(question: str, context_chunks: List[dict]) -> str:
         except Exception as e:
             print("LLM error:", e)
 
+    # Extractive fallback: include full retrieved chunks (max 500 chars each)
     parts = []
     for c in context_chunks[:3]:
-        parts.append(f"[{c['filename']}] {c['text'][:300]}")
+        parts.append(f"[{c['filename']}] {c['text']}")
     return "Based on retrieved documents:\n\n" + "\n\n".join(parts)
 
 def chunk_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> List[str]:
@@ -203,7 +204,7 @@ class QueryResponse(BaseModel):
 # ============= Root =============
 @app.get("/")
 async def root():
-    return {"message": "Multi-Tenant RAG Platform (Real RAG)", "status": "running", "version": "2.8.0", "docs": "/docs"}
+    return {"message": "Multi-Tenant RAG Platform (Real RAG)", "status": "running", "version": "2.8.1", "docs": "/docs"}
 
 # ============= Health (GET + HEAD for uptime monitors) =============
 @app.api_route("/health", methods=["GET", "HEAD"])

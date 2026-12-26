@@ -1,6 +1,8 @@
 # 🧠 Multi-Tenant RAG Platform (FastAPI + React)
 
-A production-ready, multi-tenant Retrieval-Augmented Generation (RAG) platform built with FastAPI (backend) and React/Vite (frontend). Upload `.txt`/`.pdf` files, ask questions, get answers with cited source chunks, and strict tenant isolation — with a built-in "I don't know" guardrail to prevent hallucinations.
+> Project history: first built in 2024, rebuilt in 2026 with per-tenant ChromaDB collections, a hybrid hallucination guardrail and an evaluation set.
+
+A multi-tenant Retrieval-Augmented Generation (RAG) platform built with FastAPI (backend) and React/Vite (frontend). Upload `.txt`/`.pdf` files, ask questions, get answers with cited source chunks, and strict tenant isolation — with a built-in "I don't know" guardrail to prevent hallucinations.
 
 ## 🚀 Live Demo
 
@@ -30,7 +32,7 @@ A production-ready, multi-tenant Retrieval-Augmented Generation (RAG) platform b
 - 🚫 **Hallucination Guardrail:** Hybrid similarity + keyword-overlap check prevents out-of-scope answers.
 - 🗂️ **CRUD Operations:** Create/list/get/delete tenants and documents.
 - 💾 **Persistence:** SQLite for metadata + ChromaDB persistent vectors (local / persistent disk).
-- ⏱️ **Rate Limiting:** Per-tenant hourly rate limit with automatic reset (`last_reset` timestamp).
+- ⏱️ **Rate Limiting:** Per-tenant hourly rate limit by plan (free 100, pro 1000, enterprise 10000 queries per hour) with automatic reset.
 - 🖥️ **React Frontend:** Upload + query UI with citations and guardrail indicator.
 - 🧪 **Evaluation:** 20-question eval set (8 answerable + 12 unanswerable) → **20/20**, **100% retrieval hit rate**.
 - 🐳 **Dockerized:** Dockerfile and `.dockerignore` included.
@@ -71,3 +73,83 @@ source venv/bin/activate
 
 pip install -r requirements.txt
 pip install chromadb
+```
+
+### 2. Configure (optional LLM)
+
+The app works without any key and returns an extractive answer built from the retrieved chunks. To get LLM-written answers, set an OpenAI key:
+
+```bash
+# Windows (PowerShell): $env:OPENAI_API_KEY="sk-..."
+export OPENAI_API_KEY=sk-...
+export OPENAI_MODEL=gpt-3.5-turbo   # optional
+```
+
+### 3. Run the backend
+
+```bash
+uvicorn app.main:app --reload
+```
+
+Swagger UI: http://127.0.0.1:8000/docs
+
+## 🖥️ Frontend Setup
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+By default the frontend calls `http://127.0.0.1:8000`. To use another backend, set `VITE_API_URL` (for example in Vercel environment variables).
+
+## 🐳 Run with Docker
+
+```bash
+docker build -t rag-platform .
+docker run -p 8000:8000 rag-platform
+```
+
+## 🔌 API Usage
+
+All document and query endpoints need the tenant's `x-api-key` header.
+
+```bash
+# 1. Create a tenant (returns id and api_key)
+curl -X POST http://127.0.0.1:8000/api/v1/tenants/ \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Acme", "namespace": "acme", "plan": "free"}'
+
+# 2. Upload a document
+curl -X POST http://127.0.0.1:8000/api/v1/documents/upload/<tenant_id> \
+  -H "x-api-key: <api_key>" \
+  -F "file=@machine_learning.txt"
+
+# 3. Ask a question
+curl -X POST http://127.0.0.1:8000/api/v1/query/<tenant_id> \
+  -H "x-api-key: <api_key>" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "What is machine learning?"}'
+```
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/api/v1/tenants/` | Create a tenant |
+| GET | `/api/v1/tenants/` | List tenants (API keys hidden) |
+| DELETE | `/api/v1/tenants/{tenant_id}` | Delete a tenant |
+| POST | `/api/v1/documents/upload/{tenant_id}` | Upload a `.txt` or `.pdf` file |
+| GET | `/api/v1/documents/{tenant_id}` | List documents |
+| DELETE | `/api/v1/documents/{tenant_id}/{doc_id}` | Delete a document |
+| POST | `/api/v1/query/{tenant_id}` | Ask a question (answer, sources, `has_relevant_data`) |
+| GET | `/api/v1/metrics/{tenant_id}` | Usage metrics |
+
+## 🧪 Evaluation
+
+The eval set has 20 questions: 8 answerable from the sample documents and 12 that are out of scope and must return "no relevant information".
+
+```bash
+cp .env.example .env   # set RAG_BASE_URL, RAG_TENANT_ID, RAG_API_KEY
+python eval_script.py
+```
+
+Upload the sample `.txt` files in this repo to a tenant first. Result: **20/20 correct, 100% retrieval hit rate** (internal eval set).

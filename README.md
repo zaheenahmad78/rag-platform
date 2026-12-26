@@ -10,6 +10,8 @@ A multi-tenant Retrieval-Augmented Generation (RAG) platform built with FastAPI 
 - 🧪 **Swagger UI:** [https://rag-platform-awm3.onrender.com/docs](https://rag-platform-awm3.onrender.com/docs)
 - 🖥️ **Live Frontend:** [https://rag-platform-frontend-three.vercel.app](https://rag-platform-frontend-three.vercel.app)
 
+*Try it: open the live frontend, click **Create demo tenant**, upload a `.txt` or `.pdf` file and ask a question. Ask something unrelated to see the "I don't know" guardrail.*
+
 *Note: The backend is hosted on Render's free tier. The first request may take 50–60 seconds to wake up the instance.*
 
 > ⚠️ **Render free tier note:** SQLite and ChromaDB use ephemeral storage on Render's free tier. Demo data (tenants, documents, embeddings) is temporary and resets on restart. For production, use a persistent disk or managed database.
@@ -33,7 +35,7 @@ A multi-tenant Retrieval-Augmented Generation (RAG) platform built with FastAPI 
 - 🗂️ **CRUD Operations:** Create/list/get/delete tenants and documents.
 - 💾 **Persistence:** SQLite for metadata + ChromaDB persistent vectors (local / persistent disk).
 - ⏱️ **Rate Limiting:** Per-tenant hourly rate limit by plan (free 100, pro 1000, enterprise 10000 queries per hour) with automatic reset.
-- 🖥️ **React Frontend:** Upload + query UI with citations and guardrail indicator.
+- 🖥️ **React Frontend:** One-click demo tenant, upload + query UI with citations and guardrail indicator.
 - 🧪 **Evaluation:** 20-question eval set (8 answerable + 12 unanswerable) → **20/20**, **100% retrieval hit rate**.
 - 🐳 **Dockerized:** Dockerfile and `.dockerignore` included.
 
@@ -101,7 +103,7 @@ npm install
 npm run dev
 ```
 
-By default the frontend calls `http://127.0.0.1:8000`. To use another backend, set `VITE_API_URL` (for example in Vercel environment variables).
+In development (`npm run dev`) the frontend calls `http://127.0.0.1:8000`. In a production build it calls the Render backend by default. To use another backend, set `VITE_API_URL` (for example in Vercel environment variables).
 
 ## 🐳 Run with Docker
 

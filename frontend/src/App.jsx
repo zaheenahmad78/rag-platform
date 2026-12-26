@@ -1,6 +1,18 @@
 import { useState } from "react";
 
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE =
+  import.meta.env.VITE_API_URL ||
+  (import.meta.env.DEV
+    ? "http://127.0.0.1:8000"
+    : "https://rag-platform-awm3.onrender.com");
+
+async function readJson(res) {
+  try {
+    return await res.json();
+  } catch {
+    return {};
+  }
+}
 
 function App() {
   const [tenantId, setTenantId] = useState("");
@@ -11,16 +23,45 @@ function App() {
   const [sources, setSources] = useState([]);
   const [hasData, setHasData] = useState(null);
   const [uploadMsg, setUploadMsg] = useState("");
+  const [tenantMsg, setTenantMsg] = useState("");
   const [loading, setLoading] = useState(false);
+
+  const handleCreateTenant = async () => {
+    setLoading(true);
+    setTenantMsg("Creating demo tenant... the first request can take up to 60 seconds while the free server wakes up.");
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/tenants/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Demo",
+          namespace: `demo-${Date.now()}`,
+          plan: "free",
+        }),
+      });
+      const data = await readJson(res);
+      if (res.ok) {
+        setTenantId(data.id);
+        setApiKey(data.api_key);
+        setTenantMsg("✅ Demo tenant created. Credentials are filled in below.");
+      } else {
+        setTenantMsg(`❌ ${data.detail || "Could not create tenant"}`);
+      }
+    } catch (err) {
+      setTenantMsg(`❌ ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleUpload = async (e) => {
     e.preventDefault();
     if (!tenantId || !apiKey || !file) {
-      setUploadMsg("Tenant ID, API Key, aur file teeno chahiye.");
+      setUploadMsg("Tenant ID, API key and a file are required.");
       return;
     }
     setLoading(true);
-    setUploadMsg("");
+    setUploadMsg("Uploading...");
     try {
       const form = new FormData();
       form.append("file", file);
@@ -29,7 +70,7 @@ function App() {
         headers: { "x-api-key": apiKey },
         body: form,
       });
-      const data = await res.json();
+      const data = await readJson(res);
       if (res.ok) {
         setUploadMsg(`✅ ${data.filename} uploaded (${data.chunks_indexed} chunks)`);
       } else {
@@ -44,7 +85,10 @@ function App() {
 
   const handleAsk = async (e) => {
     e.preventDefault();
-    if (!tenantId || !apiKey || !query) return;
+    if (!tenantId || !apiKey || !query) {
+      setAnswer("Error: create a demo tenant (or enter credentials) and type a question.");
+      return;
+    }
     setLoading(true);
     setAnswer("");
     setSources([]);
@@ -58,7 +102,7 @@ function App() {
         },
         body: JSON.stringify({ query }),
       });
-      const data = await res.json();
+      const data = await readJson(res);
       if (res.ok) {
         setAnswer(data.answer || "");
         setSources(data.sources || []);
@@ -73,14 +117,26 @@ function App() {
     }
   };
 
+  const box = { background: "#f5f5f5", padding: "1rem", borderRadius: 8, marginBottom: "1rem" };
+
   return (
     <div style={{ maxWidth: 900, margin: "2rem auto", fontFamily: "system-ui", padding: "0 1rem" }}>
       <h1>🧠 Multi-Tenant RAG Platform</h1>
-      <p style={{ color: "#666" }}>Upload documents &amp; ask questions with source citations</p>
+      <p style={{ color: "#666" }}>
+        Upload documents &amp; ask questions with source citations. Each tenant's data is isolated.
+      </p>
 
       {/* Credentials */}
-      <div style={{ background: "#f5f5f5", padding: "1rem", borderRadius: 8, marginBottom: "1rem" }}>
+      <div style={box}>
         <h3>1. Credentials</h3>
+        <p style={{ marginTop: 0, color: "#555", fontSize: 14 }}>
+          New here? Create a demo tenant to get a Tenant ID and API key automatically.
+          Demo data is temporary and resets when the free server restarts.
+        </p>
+        <button type="button" onClick={handleCreateTenant} disabled={loading} style={{ marginBottom: 8 }}>
+          Create demo tenant
+        </button>
+        {tenantMsg && <p style={{ margin: "4px 0 8px" }}>{tenantMsg}</p>}
         <input
           placeholder="Tenant ID"
           value={tenantId}
@@ -96,7 +152,7 @@ function App() {
       </div>
 
       {/* Upload */}
-      <div style={{ background: "#f5f5f5", padding: "1rem", borderRadius: 8, marginBottom: "1rem" }}>
+      <div style={box}>
         <h3>2. Upload Document</h3>
         <form onSubmit={handleUpload} style={{ display: "flex", gap: 8 }}>
           <input type="file" onChange={(e) => setFile(e.target.files[0])} accept=".txt,.pdf" />
@@ -106,7 +162,7 @@ function App() {
       </div>
 
       {/* Query */}
-      <div style={{ background: "#f5f5f5", padding: "1rem", borderRadius: 8 }}>
+      <div style={{ ...box, marginBottom: 0 }}>
         <h3>3. Ask a Question</h3>
         <form onSubmit={handleAsk} style={{ display: "flex", gap: 8 }}>
           <input
@@ -135,7 +191,7 @@ function App() {
             {sources.map((s, i) => (
               <div key={i} style={{ border: "1px solid #ddd", padding: 8, marginTop: 8, borderRadius: 8 }}>
                 <div><strong>{s.filename}</strong> (chunk {s.chunk_index}, score: {s.score})</div>
-                <div style={{ fontSize: 13, color: "#555", marginTop: 4 }}>{s.text.slice(0, 300)}...</div>
+                <div style={{ fontSize: 13, color: "#555", marginTop: 4 }}>{(s.text || "").slice(0, 300)}...</div>
               </div>
             ))}
           </div>
